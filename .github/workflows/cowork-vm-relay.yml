@@ -1,0 +1,39 @@
+name: Fetch Cowork VM files
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download VM files from Anthropic CDN
+        run: |
+          set -e
+          mkdir -p vm-files
+          base="https://downloads.claude.ai/vms/linux/arm64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
+          curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+            -o vm-files/rootfs.vhdx.zst "$base/rootfs.vhdx.zst"
+          curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+            -o vm-files/vmlinuz.zst "$base/vmlinuz.zst"
+          curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+            -o vm-files/initrd.zst "$base/initrd.zst"
+
+      - name: Verify SHA256 checksums
+        run: |
+          set -e
+          cd vm-files
+          echo "c2eb85af092e39f635b5ca2f129c6f943885245a477a111e5514463612c9b17d  rootfs.vhdx.zst" | sha256sum -c -
+          echo "f380613cca6621662cfa10c501ff38dff5769526578db5e57b3cbe2b0e2fbafb  vmlinuz.zst" | sha256sum -c -
+          echo "9d3a8f648efdb7006de4d20f5775cbc8532459a6be5519fbed27e606a5b105ec  initrd.zst" | sha256sum -c -
+
+      - name: Publish as GitHub Release
+        run: |
+          set -e
+          tag="cowork-vm-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$tag" vm-files/* \
+            --title "Cowork VM files (2a762ad)" \
+            --notes "Auto-fetched from https://downloads.claude.ai/vms/linux/arm64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
