@@ -31,9 +31,12 @@ jobs:
           echo "9d3a8f648efdb7006de4d20f5775cbc8532459a6be5519fbed27e606a5b105ec  initrd.zst" | sha256sum -c -
 
       - name: Publish as GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           tag="cowork-vm-$(date +%Y%m%d-%H%M%S)"
           gh release create "$tag" vm-files/* \
+          gh release create "$tag" vm-files/* -R "$GITHUB_REPOSITORY" \
             --title "Cowork VM files (2a762ad)" \
             --notes "Auto-fetched from https://downloads.claude.ai/vms/linux/arm64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
