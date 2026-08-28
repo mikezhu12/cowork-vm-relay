@@ -36,7 +36,6 @@ jobs:
         run: |
           set -e
           tag="cowork-vm-$(date +%Y%m%d-%H%M%S)"
-          gh release create "$tag" vm-files/* \
           gh release create "$tag" vm-files/* -R "$GITHUB_REPOSITORY" \
             --title "Cowork VM files (2a762ad)" \
             --notes "Auto-fetched from https://downloads.claude.ai/vms/linux/arm64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
