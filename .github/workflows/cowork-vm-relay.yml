@@ -1,4 +1,4 @@
-name: Fetch Cowork VM files
+name: Fetch Cowork VM files (x64)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ jobs:
   fetch:
     runs-on: ubuntu-latest
     steps:
-      - name: Download VM files from Anthropic CDN
+      - name: Download VM files from Anthropic CDN (linux/x64)
         run: |
           set -e
           mkdir -p vm-files
-          base="https://downloads.claude.ai/vms/linux/arm64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
+          base="https://downloads.claude.ai/vms/linux/x64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
           curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
             -o vm-files/rootfs.vhdx.zst "$base/rootfs.vhdx.zst"
           curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
@@ -22,20 +22,21 @@ jobs:
           curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
             -o vm-files/initrd.zst "$base/initrd.zst"
 
-      - name: Verify SHA256 checksums
+      - name: Verify SHA256 checksums (x64 bundle 2a762ad, 2026-08-13)
         run: |
           set -e
           cd vm-files
-          echo "c2eb85af092e39f635b5ca2f129c6f943885245a477a111e5514463612c9b17d  rootfs.vhdx.zst" | sha256sum -c -
-          echo "f380613cca6621662cfa10c501ff38dff5769526578db5e57b3cbe2b0e2fbafb  vmlinuz.zst" | sha256sum -c -
-          echo "9d3a8f648efdb7006de4d20f5775cbc8532459a6be5519fbed27e606a5b105ec  initrd.zst" | sha256sum -c -
+          echo "90066a2ab3b7b406db53ba3d9e95168aeadab788d921a94bc00e94b6f1950d98  rootfs.vhdx.zst" | sha256sum -c -
+          echo "8c74da17c86a7efad89b43fd0d11235dc257b13a7f56b2fdd3677d3fe3562a3e  vmlinuz.zst" | sha256sum -c -
+          echo "6bf448d34e72d8c0bbda9c32eb3589e2b602b6c780df6880212e2cf7a778fa34  initrd.zst" | sha256sum -c -
+          ls -l
 
       - name: Publish as GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          tag="cowork-vm-$(date +%Y%m%d-%H%M%S)"
+          tag="cowork-vm-x64-$(date +%Y%m%d-%H%M%S)"
           gh release create "$tag" vm-files/* -R "$GITHUB_REPOSITORY" \
-            --title "Cowork VM files (2a762ad)" \
-            --notes "Auto-fetched from https://downloads.claude.ai/vms/linux/arm64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
+            --title "Cowork VM files x64 (2a762ad)" \
+            --notes "Auto-fetched from https://downloads.claude.ai/vms/linux/x64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
