@@ -1,7 +1,16 @@
-name: Fetch Cowork VM files (x64)
+name: Fetch Cowork VM files (by bundle sha)
 
 on:
   workflow_dispatch:
+    inputs:
+      bundle_sha:
+        description: 'VM bundle sha (versions[0].sha)'
+        required: true
+        default: '882518393ed4ce89020bd48d99d5daf114999773'
+      platform:
+        description: 'platform dir'
+        required: true
+        default: 'linux/x64'
 
 permissions:
   contents: write
@@ -10,33 +19,42 @@ jobs:
   fetch:
     runs-on: ubuntu-latest
     steps:
-      - name: Download VM files from Anthropic CDN (linux/x64)
+      - name: Download VM files from Anthropic CDN
         run: |
           set -e
           mkdir -p vm-files
-          base="https://downloads.claude.ai/vms/linux/x64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
-          curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
-            -o vm-files/rootfs.vhdx.zst "$base/rootfs.vhdx.zst"
-          curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
-            -o vm-files/vmlinuz.zst "$base/vmlinuz.zst"
-          curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
-            -o vm-files/initrd.zst "$base/initrd.zst"
+          base="https://downloads.claude.ai/vms/${{ inputs.platform }}/${{ inputs.bundle_sha }}"
+          echo "base=$base"
+          for f in rootfs.vhdx.zst vmlinuz.zst initrd.zst; do
+            echo "== downloading $f =="
+            curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+              -o "vm-files/$f" "$base/$f"
+          done
+          echo "== sizes =="
+          ls -l vm-files
 
-      - name: Verify SHA256 checksums (x64 bundle 2a762ad, 2026-08-13)
+      - name: Compute SHA256
+        run: |
+          cd vm-files
+          sha256sum rootfs.vhdx.zst vmlinuz.zst initrd.zst | tee ../sha256.txt
+
+      - name: Sanity-check zstd magic
         run: |
           set -e
           cd vm-files
-          echo "90066a2ab3b7b406db53ba3d9e95168aeadab788d921a94bc00e94b6f1950d98  rootfs.vhdx.zst" | sha256sum -c -
-          echo "8c74da17c86a7efad89b43fd0d11235dc257b13a7f56b2fdd3677d3fe3562a3e  vmlinuz.zst" | sha256sum -c -
-          echo "6bf448d34e72d8c0bbda9c32eb3589e2b602b6c780df6880212e2cf7a778fa34  initrd.zst" | sha256sum -c -
-          ls -l
+          for f in *.zst; do
+            magic=$(xxd -p -l4 "$f")
+            echo "$f magic=$magic"
+            test "$magic" = "28b52ffd"
+          done
 
       - name: Publish as GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          tag="cowork-vm-x64-$(date +%Y%m%d-%H%M%S)"
+          tag="cowork-vm-${{ inputs.bundle_sha }}"
+          cp sha256.txt vm-files/
           gh release create "$tag" vm-files/* -R "$GITHUB_REPOSITORY" \
-            --title "Cowork VM files x64 (2a762ad)" \
-            --notes "Auto-fetched from https://downloads.claude.ai/vms/linux/x64/2a762adfc2eea13eca0d113a2e6452ff00ae3f62"
+            --title "Cowork VM files (${{ inputs.bundle_sha }})" \
+            --notes "Auto-fetched from https://downloads.claude.ai/vms/${{ inputs.platform }}/${{ inputs.bundle_sha }}"
