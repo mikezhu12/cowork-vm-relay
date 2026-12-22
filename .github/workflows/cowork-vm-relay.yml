@@ -1,102 +1,40 @@
-name: Fetch Cowork VM files
+name: Relay Claude Desktop Windows installer
 
 on:
   workflow_dispatch:
     inputs:
-      desktop_version:
-        description: 'Claude Desktop version used to resolve the VM manifest'
-        required: true
-        default: '19.39161.4'
       bundle_sha:
-        description: 'Optional exact bundle SHA. Leave empty to read it from the Desktop package.'
-        required: false
-        default: ''
-      platform:
-        description: 'VM platform directory'
+        description: 'Existing Cowork VM release SHA to attach the installer to'
         required: true
-        default: 'linux/x64'
+        default: '9430e0e7c16654c4944a5c333c49c2909fb8fc00'
 
 permissions:
   contents: write
 
 jobs:
-  fetch:
+  relay:
     runs-on: ubuntu-latest
     steps:
-      - name: Resolve bundle SHA from the matching Desktop package
-        id: resolve
-        shell: bash
-        env:
-          DESKTOP_VERSION: ${{ inputs.desktop_version }}
-          BUNDLE_INPUT: ${{ inputs.bundle_sha }}
-        run: |
-          set -euo pipefail
-          mkdir -p work
-
-          bundle_sha="$(printf '%s' "$BUNDLE_INPUT" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
-          if [[ -z "$bundle_sha" ]]; then
-            desktop_url="https://github.com/patrickjaja/claude-desktop-extra/releases/download/v${DESKTOP_VERSION}/claude-desktop-${DESKTOP_VERSION}-1-linux.tar.gz"
-            echo "Downloading the same-version Desktop package for manifest discovery"
-            curl -fL --retry 10 --retry-all-errors --retry-delay 5 \
-              --connect-timeout 30 --max-time 1800 \
-              -o work/desktop.tar.gz "$desktop_url"
-
-            app_asar="$(tar -tzf work/desktop.tar.gz | grep -E '(^|/)app\.asar$' | head -n 1)"
-            test -n "$app_asar"
-            tar -xzf work/desktop.tar.gz -O "$app_asar" > work/app.asar
-
-            bundle_sha="$(grep -aEo 'sha:"[0-9a-f]{40}"' work/app.asar | head -n 1 | sed -E 's/sha:"([0-9a-f]{40})"/\1/')"
-          fi
-
-          [[ "$bundle_sha" =~ ^[0-9a-f]{40}$ ]]
-          echo "bundle_sha=$bundle_sha" >> "$GITHUB_OUTPUT"
-          printf '%s\n' "$bundle_sha" > work/bundle_sha.txt
-          echo "bundle_sha=$bundle_sha"
-
-      - name: Download VM files from Anthropic CDN
-        shell: bash
-        env:
-          BUNDLE_SHA: ${{ steps.resolve.outputs.bundle_sha }}
-          PLATFORM: ${{ inputs.platform }}
-        run: |
-          set -euo pipefail
-          mkdir -p vm-files
-          base="https://downloads.claude.ai/vms/${PLATFORM}/${BUNDLE_SHA}"
-          echo "base=$base"
-          for f in rootfs.vhdx.zst vmlinuz.zst initrd.zst; do
-            echo "== downloading $f =="
-            curl -fL --retry 15 --retry-all-errors --retry-delay 5 \
-              --connect-timeout 30 --max-time 3600 \
-              -o "vm-files/$f" "$base/$f"
-          done
-          ls -lh vm-files
-
-      - name: Compute SHA256 and validate zstd files
+      - name: Download and verify the official installer
         shell: bash
         run: |
           set -euo pipefail
-          sha256sum vm-files/rootfs.vhdx.zst vm-files/vmlinuz.zst vm-files/initrd.zst | tee sha256.txt
-          for f in vm-files/*.zst; do
-            magic="$(xxd -p -l4 "$f")"
-            echo "$f magic=$magic"
-            test "$magic" = "28b52ffd"
-          done
-          cp work/bundle_sha.txt vm-files/
+          url='https://downloads.claude.ai/releases/win32/x64/19.39161.4/Claude-bdcc341237f0c18e7a65968e2f60a781969860d6.exe'
+          expected='a62ce8bac79105cdbed62780d1d6703bc3a04bc935d577cb5c92ca926e9b405a'
+          curl -fL --retry 15 --retry-all-errors --retry-delay 5 \
+            --connect-timeout 30 --max-time 1800 \
+            -o Claude-Desktop-19.39161.4.exe "$url"
+          printf '%s  %s\n' "$expected" 'Claude-Desktop-19.39161.4.exe' | sha256sum --check --status
+          printf '%s  %s\n' "$expected" 'Claude-Desktop-19.39161.4.exe' > installer-sha256.txt
 
-      - name: Publish or update GitHub Release
+      - name: Upload the installer to the existing Cowork release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          BUNDLE_SHA: ${{ steps.resolve.outputs.bundle_sha }}
-          PLATFORM: ${{ inputs.platform }}
-          DESKTOP_VERSION: ${{ inputs.desktop_version }}
+          BUNDLE_SHA: ${{ inputs.bundle_sha }}
         run: |
           set -euo pipefail
+          [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{40}$ ]]
           tag="cowork-vm-${BUNDLE_SHA}"
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" vm-files/* sha256.txt --clobber -R "$GITHUB_REPOSITORY"
-          else
-            gh release create "$tag" vm-files/* sha256.txt -R "$GITHUB_REPOSITORY" \
-              --title "Cowork VM files ($BUNDLE_SHA)" \
-              --notes "Desktop $DESKTOP_VERSION; fetched from https://downloads.claude.ai/vms/$PLATFORM/$BUNDLE_SHA"
-          fi
+          gh release upload "$tag" Claude-Desktop-19.39161.4.exe installer-sha256.txt \
+            --clobber -R "$GITHUB_REPOSITORY"
