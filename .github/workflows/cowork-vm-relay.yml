@@ -1,14 +1,18 @@
-name: Fetch Cowork VM files (by bundle sha)
+name: Fetch Cowork VM files
 
 on:
   workflow_dispatch:
     inputs:
-      bundle_sha:
-        description: 'VM bundle sha (versions[0].sha)'
+      desktop_version:
+        description: 'Claude Desktop version used to resolve the VM manifest'
         required: true
-        default: '882518393ed4ce89020bd48d99d5daf114999773'
+        default: '19.39161.4'
+      bundle_sha:
+        description: 'Optional exact bundle SHA. Leave empty to read it from the Desktop package.'
+        required: false
+        default: ''
       platform:
-        description: 'platform dir'
+        description: 'VM platform directory'
         required: true
         default: 'linux/x64'
 
@@ -19,42 +23,80 @@ jobs:
   fetch:
     runs-on: ubuntu-latest
     steps:
-      - name: Download VM files from Anthropic CDN
+      - name: Resolve bundle SHA from the matching Desktop package
+        id: resolve
+        shell: bash
+        env:
+          DESKTOP_VERSION: ${{ inputs.desktop_version }}
+          BUNDLE_INPUT: ${{ inputs.bundle_sha }}
         run: |
-          set -e
+          set -euo pipefail
+          mkdir -p work
+
+          bundle_sha="$(printf '%s' "$BUNDLE_INPUT" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ -z "$bundle_sha" ]]; then
+            desktop_url="https://github.com/patrickjaja/claude-desktop-extra/releases/download/v${DESKTOP_VERSION}/claude-desktop-${DESKTOP_VERSION}-1-linux.tar.gz"
+            echo "Downloading the same-version Desktop package for manifest discovery"
+            curl -fL --retry 10 --retry-all-errors --retry-delay 5 \
+              --connect-timeout 30 --max-time 1800 \
+              -o work/desktop.tar.gz "$desktop_url"
+
+            app_asar="$(tar -tzf work/desktop.tar.gz | grep -E '(^|/)app\.asar$' | head -n 1)"
+            test -n "$app_asar"
+            tar -xzf work/desktop.tar.gz -O "$app_asar" > work/app.asar
+
+            bundle_sha="$(grep -aEo 'sha:"[0-9a-f]{40}"' work/app.asar | head -n 1 | sed -E 's/sha:"([0-9a-f]{40})"/\1/')"
+          fi
+
+          [[ "$bundle_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "bundle_sha=$bundle_sha" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$bundle_sha" > work/bundle_sha.txt
+          echo "bundle_sha=$bundle_sha"
+
+      - name: Download VM files from Anthropic CDN
+        shell: bash
+        env:
+          BUNDLE_SHA: ${{ steps.resolve.outputs.bundle_sha }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
           mkdir -p vm-files
-          base="https://downloads.claude.ai/vms/${{ inputs.platform }}/${{ inputs.bundle_sha }}"
+          base="https://downloads.claude.ai/vms/${PLATFORM}/${BUNDLE_SHA}"
           echo "base=$base"
           for f in rootfs.vhdx.zst vmlinuz.zst initrd.zst; do
             echo "== downloading $f =="
-            curl -L --retry 15 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+            curl -fL --retry 15 --retry-all-errors --retry-delay 5 \
+              --connect-timeout 30 --max-time 3600 \
               -o "vm-files/$f" "$base/$f"
           done
-          echo "== sizes =="
-          ls -l vm-files
+          ls -lh vm-files
 
-      - name: Compute SHA256
+      - name: Compute SHA256 and validate zstd files
+        shell: bash
         run: |
-          cd vm-files
-          sha256sum rootfs.vhdx.zst vmlinuz.zst initrd.zst | tee ../sha256.txt
-
-      - name: Sanity-check zstd magic
-        run: |
-          set -e
-          cd vm-files
-          for f in *.zst; do
-            magic=$(xxd -p -l4 "$f")
+          set -euo pipefail
+          sha256sum vm-files/rootfs.vhdx.zst vm-files/vmlinuz.zst vm-files/initrd.zst | tee sha256.txt
+          for f in vm-files/*.zst; do
+            magic="$(xxd -p -l4 "$f")"
             echo "$f magic=$magic"
             test "$magic" = "28b52ffd"
           done
+          cp work/bundle_sha.txt vm-files/
 
-      - name: Publish as GitHub Release
+      - name: Publish or update GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BUNDLE_SHA: ${{ steps.resolve.outputs.bundle_sha }}
+          PLATFORM: ${{ inputs.platform }}
+          DESKTOP_VERSION: ${{ inputs.desktop_version }}
         run: |
-          set -e
-          tag="cowork-vm-${{ inputs.bundle_sha }}"
-          cp sha256.txt vm-files/
-          gh release create "$tag" vm-files/* -R "$GITHUB_REPOSITORY" \
-            --title "Cowork VM files (${{ inputs.bundle_sha }})" \
-            --notes "Auto-fetched from https://downloads.claude.ai/vms/${{ inputs.platform }}/${{ inputs.bundle_sha }}"
+          set -euo pipefail
+          tag="cowork-vm-${BUNDLE_SHA}"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" vm-files/* sha256.txt --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" vm-files/* sha256.txt -R "$GITHUB_REPOSITORY" \
+              --title "Cowork VM files ($BUNDLE_SHA)" \
+              --notes "Desktop $DESKTOP_VERSION; fetched from https://downloads.claude.ai/vms/$PLATFORM/$BUNDLE_SHA"
+          fi
