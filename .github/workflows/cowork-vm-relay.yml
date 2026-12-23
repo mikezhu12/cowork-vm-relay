@@ -1,48 +1,143 @@
-name: Relay Claude Desktop Windows installer
+name: Inspect and relay Claude Desktop offline MSIX
 
 on:
   workflow_dispatch:
-    inputs:
-      bundle_sha:
-        description: "Existing Cowork VM release SHA"
-        required: true
-        default: "9430e0e7c16654c4944a5c333c49c2909fb8fc00"
 
 permissions:
   contents: write
 
 jobs:
-  relay:
-    runs-on: ubuntu-latest
-
+  inspect-and-relay:
+    runs-on: windows-latest
+    timeout-minutes: 120
     steps:
-      - name: Download and verify the official installer
-        shell: bash
+      - name: Download and inspect the official offline MSIX
+        shell: pwsh
         run: |
-          set -euo pipefail
-          url='https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe'
-          expected='02B453A87187EF5A3EF0D542022804F584D848EF576F74C03C21F6DCF70A546E'
-          file='Claude-Desktop-19.39161.7.exe'
+          $ErrorActionPreference = 'Stop'
+          $endpoint = 'https://api.anthropic.com/api/desktop/win32/x64/offline/latest/redirect'
+          $handler = [System.Net.Http.HttpClientHandler]::new()
+          $handler.AllowAutoRedirect = $false
+          $client = [System.Net.Http.HttpClient]::new($handler)
+          try {
+            $response = $client.GetAsync($endpoint, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            if ([int]$response.StatusCode -notin @(301, 302, 303, 307, 308)) {
+              $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+              throw "Official MSIX endpoint returned HTTP $([int]$response.StatusCode): $body"
+            }
+            $downloadUrl = $response.Headers.Location.AbsoluteUri
+          }
+          finally {
+            if ($response) { $response.Dispose() }
+            $client.Dispose()
+            $handler.Dispose()
+          }
 
-          curl -fL --retry 15 --retry-all-errors --retry-delay 5 \
-            --connect-timeout 30 --max-time 1800 \
-            -o "$file" "$url"
+          $installer = Join-Path $env:RUNNER_TEMP 'Claude-Desktop-Offline.msix'
+          curl.exe --fail --location --retry 12 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 7200 --output $installer $downloadUrl
+          if ($LASTEXITCODE -ne 0) { throw "MSIX download failed with curl exit code $LASTEXITCODE" }
 
-          printf '%s  %s\n' "$expected" "$file" | sha256sum --check
-          printf '%s  %s\n' "$expected" "$file" > installer-sha256.txt
+          $signature = Get-AuthenticodeSignature -FilePath $installer
+          if ($signature.Status -ne 'Valid') { throw "MSIX signature is $($signature.Status), expected Valid" }
 
-      - name: Upload installer to the existing Cowork release
-        shell: bash
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($installer)
+          try {
+            $manifestEntry = $archive.GetEntry('AppxManifest.xml')
+            if (-not $manifestEntry) { throw 'AppxManifest.xml was not found in the MSIX' }
+            $manifestReader = [System.IO.StreamReader]::new($manifestEntry.Open())
+            try { [xml]$manifest = $manifestReader.ReadToEnd() } finally { $manifestReader.Dispose() }
+            $identity = $manifest.SelectSingleNode("/*[local-name()='Package']/*[local-name()='Identity']")
+            if (-not $identity) { throw 'Package Identity was not found in AppxManifest.xml' }
+            $desktopVersion = $identity.GetAttribute('Version')
+
+            $asarEntry = $archive.GetEntry('app/resources/app.asar')
+            if (-not $asarEntry) { throw 'app/resources/app.asar was not found in the MSIX' }
+            $asarPath = Join-Path $env:RUNNER_TEMP 'app.asar'
+            $inputStream = $asarEntry.Open()
+            $outputStream = [System.IO.File]::Create($asarPath)
+            try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose(); $inputStream.Dispose() }
+          }
+          finally { $archive.Dispose() }
+
+          $asarText = [System.IO.File]::ReadAllText($asarPath)
+          $matches = [regex]::Matches($asarText, '(?<!\d)2\.1\.\d{1,4}(?!\d)')
+          if ($matches.Count -eq 0) { throw 'No Claude Code 2.1.x version string was found in app.asar' }
+          $versions = foreach ($match in $matches) { [version]$match.Value }
+          $codeVersion = $versions | Sort-Object -Descending | Select-Object -First 1
+          if ($codeVersion -lt [version]'2.1.354') { throw "Highest embedded Claude Code version is $codeVersion, below required 2.1.354" }
+
+          $packageHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
+          $packageSize = (Get-Item -LiteralPath $installer).Length
+          $report = @(
+            "Official download endpoint: $endpoint",
+            "Resolved download host: $(([uri]$downloadUrl).Host)",
+            "MSIX identity: $($identity.GetAttribute('Name'))",
+            "Desktop package version: $desktopVersion",
+            "Embedded Code version check: highest 2.1.x string in app.asar is $codeVersion",
+            "Authenticode status: $($signature.Status)",
+            "Signer: $($signature.SignerCertificate.Subject)",
+            "Package size bytes: $packageSize",
+            "Package SHA256: $packageHash"
+          )
+          $reportPath = Join-Path $env:RUNNER_TEMP 'msix-inspection-report.txt'
+          $report | Set-Content -Encoding utf8 -LiteralPath $reportPath
+          $report | ForEach-Object { Write-Host $_ }
+          $report | ForEach-Object { Add-Content -Encoding utf8 -Path $env:GITHUB_STEP_SUMMARY -Value "- $_" }
+
+          $chunkSize = 1700MB
+          $buffer = [byte[]]::new(8MB)
+          $inputFile = [System.IO.File]::OpenRead($installer)
+          $assetPaths = [System.Collections.Generic.List[string]]::new()
+          $chunkNumber = 1
+          try {
+            while ($inputFile.Position -lt $inputFile.Length) {
+              $chunkPath = Join-Path $env:RUNNER_TEMP ('Claude-Desktop-Offline.msix.part{0:D2}' -f $chunkNumber)
+              $chunkStream = [System.IO.File]::Create($chunkPath)
+              $remaining = [Math]::Min([long]$chunkSize, $inputFile.Length - $inputFile.Position)
+              try {
+                while ($remaining -gt 0) {
+                  $readCount = $inputFile.Read($buffer, 0, [int][Math]::Min([long]$buffer.Length, $remaining))
+                  if ($readCount -le 0) { throw 'Unexpected end of MSIX while splitting the package' }
+                  $chunkStream.Write($buffer, 0, $readCount)
+                  $remaining -= $readCount
+                }
+              }
+              finally { $chunkStream.Dispose() }
+              $assetPaths.Add($chunkPath)
+              $chunkNumber++
+            }
+          }
+          finally { $inputFile.Dispose() }
+
+          $joinCommand = 'copy /b ' + (($assetPaths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join '+') + ' Claude-Desktop-Offline.msix'
+          $joinPath = Join-Path $env:RUNNER_TEMP 'join-msix-on-Windows.txt'
+          @(
+            'Download every Claude-Desktop-Offline.msix.partNN asset from this release into one folder.',
+            'Then run this command in Command Prompt:',
+            $joinCommand,
+            'Finally verify the joined file SHA256 against msix-inspection-report.txt.'
+          ) | Set-Content -Encoding utf8 -LiteralPath $joinPath
+          $assetPaths.Add($reportPath)
+          $assetPaths.Add($joinPath)
+          $env:MSIX_ASSET_PATHS = $assetPaths -join ';'
+          $env:MSIX_RELEASE_TAG = 'claude-desktop-offline-msix-' + $env:GITHUB_RUN_ID
+          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "MSIX_ASSET_PATHS=$($env:MSIX_ASSET_PATHS)"
+          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "MSIX_RELEASE_TAG=$($env:MSIX_RELEASE_TAG)"
+
+      - name: Publish inspection report and MSIX chunks to a dedicated release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          BUNDLE_SHA: ${{ inputs.bundle_sha }}
         run: |
-          set -euo pipefail
-          [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          tag="cowork-vm-${BUNDLE_SHA}"
-
-          gh release upload "$tag" \
-            Claude-Desktop-19.39161.7.exe \
-            installer-sha256.txt \
-            --clobber \
-            -R "$GITHUB_REPOSITORY"
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:MSIX_RELEASE_TAG
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --title 'Claude Desktop offline MSIX' --notes 'Official Anthropic Windows offline MSIX, split into GitHub-compatible assets, with package inspection report.'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create the dedicated MSIX release' }
+          }
+          $assets = $env:MSIX_ASSET_PATHS -split ';'
+          gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Could not upload MSIX assets to the release' }
+          Write-Host "Release URL: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"
