@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       bundle_sha:
-        description: 'Existing Cowork VM release SHA to attach the installer to'
+        description: "Existing Cowork VM release SHA"
         required: true
-        default: '9430e0e7c16654c4944a5c333c49c2909fb8fc00'
+        default: "9430e0e7c16654c4944a5c333c49c2909fb8fc00"
 
 permissions:
   contents: write
@@ -14,20 +14,24 @@ permissions:
 jobs:
   relay:
     runs-on: ubuntu-latest
+
     steps:
       - name: Download and verify the official installer
         shell: bash
         run: |
           set -euo pipefail
-          url='https://downloads.claude.ai/releases/win32/x64/19.39161.4/Claude-bdcc341237f0c18e7a65968e2f60a781969860d6.exe'
-          expected='a62ce8bac79105cdbed62780d1d6703bc3a04bc935d577cb5c92ca926e9b405a'
+          url='https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe'
+          expected='02B453A87187EF5A3EF0D542022804F584D848EF576F74C03C21F6DCF70A546E'
+          file='Claude-Desktop-19.39161.7.exe'
+
           curl -fL --retry 15 --retry-all-errors --retry-delay 5 \
             --connect-timeout 30 --max-time 1800 \
-            -o Claude-Desktop-19.39161.4.exe "$url"
-          printf '%s  %s\n' "$expected" 'Claude-Desktop-19.39161.4.exe' | sha256sum --check --status
-          printf '%s  %s\n' "$expected" 'Claude-Desktop-19.39161.4.exe' > installer-sha256.txt
+            -o "$file" "$url"
 
-      - name: Upload the installer to the existing Cowork release
+          printf '%s  %s\n' "$expected" "$file" | sha256sum --check
+          printf '%s  %s\n' "$expected" "$file" > installer-sha256.txt
+
+      - name: Upload installer to the existing Cowork release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -36,5 +40,9 @@ jobs:
           set -euo pipefail
           [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{40}$ ]]
           tag="cowork-vm-${BUNDLE_SHA}"
-          gh release upload "$tag" Claude-Desktop-19.39161.4.exe installer-sha256.txt \
-            --clobber -R "$GITHUB_REPOSITORY"
+
+          gh release upload "$tag" \
+            Claude-Desktop-19.39161.7.exe \
+            installer-sha256.txt \
+            --clobber \
+            -R "$GITHUB_REPOSITORY"
